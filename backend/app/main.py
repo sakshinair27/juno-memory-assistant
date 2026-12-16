@@ -1,15 +1,19 @@
 """FastAPI app: chat, memory panel, tasks panel, voice."""
 from __future__ import annotations
 
+import contextvars
+import json
 import logging
 import os
+import queue
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anthropic
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -78,21 +82,22 @@ def health():
             "tracing": tracing.ENABLED}
 
 
-@app.post("/api/chat")
-def chat(req: ChatRequest):
+def _require_key() -> None:
     if not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
         raise HTTPException(503, "ANTHROPIC_API_KEY is not set — add it to .env and restart the backend.")
-    try:
-        # Reply first; extraction + conflict resolution run in the background (poll /api/turns/{turn_id}).
-        out = state["agent"].run(req.session_id, req.message, [m.model_dump() for m in req.history],
-                                 background_memory=True)
-    except anthropic.APIStatusError as e:
+
+
+def _api_error(e: Exception) -> tuple[int, str]:
+    if isinstance(e, anthropic.APIStatusError):
         log.exception("model call failed")
-        raise HTTPException(502, f"Model API error ({e.status_code}): {e.message}")
-    except anthropic.APIConnectionError:
-        raise HTTPException(502, "Couldn't reach the Anthropic API.")
-    finally:
-        tracing.flush()
+        return 502, f"Model API error ({e.status_code}): {e.message}"
+    if isinstance(e, anthropic.APIConnectionError):
+        return 502, "Couldn't reach the Anthropic API."
+    log.exception("chat turn failed")
+    return 500, "Something went wrong on the server."
+
+
+def _payload(out: dict) -> dict:
     return {
         "reply": out.get("reply", ""),
         "route": out.get("route"),
@@ -102,6 +107,50 @@ def chat(req: ChatRequest):
         "turn_id": out.get("turn_id"),
         "tool_calls": out.get("tool_calls", []),
     }
+
+
+@app.post("/api/chat")
+def chat(req: ChatRequest):
+    _require_key()
+    try:
+        # Reply first; extraction + conflict resolution run in the background (poll /api/turns/{turn_id}).
+        out = state["agent"].run(req.session_id, req.message, [m.model_dump() for m in req.history],
+                                 background_memory=True)
+    except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
+        raise HTTPException(*_api_error(e))
+    finally:
+        tracing.flush()
+    return _payload(out)
+
+
+@app.post("/api/chat/stream")
+def chat_stream(req: ChatRequest):
+    """Same turn as /api/chat, streamed as Server-Sent Events:
+    `delta` events carry reply text as it's written, then one `done` event carries the
+    full payload (its `reply` is authoritative), or an `error` event."""
+    _require_key()
+    q: queue.Queue = queue.Queue()
+
+    def work() -> None:
+        try:
+            out = state["agent"].run(req.session_id, req.message, [m.model_dump() for m in req.history],
+                                     background_memory=True, on_text=lambda t: q.put(("delta", {"text": t})))
+            q.put(("done", _payload(out)))
+        except Exception as e:  # noqa: BLE001 - reported to the client as an error event
+            q.put(("error", {"detail": _api_error(e)[1]}))
+        finally:
+            tracing.flush()
+            q.put(None)
+
+    threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
+
+    def events():
+        while (item := q.get()) is not None:
+            kind, data = item
+            yield f"event: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/turns/{turn_id}")

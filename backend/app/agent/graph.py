@@ -26,7 +26,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
-from typing import Any, TypedDict
+from typing import Any, Callable, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
@@ -139,6 +139,7 @@ class MemoryAgent:
         self._memory_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory")
         self._memory_results: OrderedDict[str, dict] = OrderedDict()
         self._lock = threading.Lock()
+        self._streams: dict[str, Callable[[str], None]] = {}  # turn_id -> text callback while streaming
 
     # ---------------- nodes ----------------
     @traced("route", as_type="chain", capture_output=False)
@@ -149,9 +150,14 @@ class MemoryAgent:
             r = RouteDecision(needs_memory=False, search_queries=[], may_contain_facts=False)
         else:
             ctx = "\n".join(f"{m['role'].upper()}: {m['content']}" for m in s.get("history", [])[-4:])
-            r = structured(RouteDecision, ROUTER_SYSTEM,
-                           f"<recent_context>\n{ctx or '(none)'}\n</recent_context>\n<latest_user_message>\n{msg}\n</latest_user_message>",
-                           max_tokens=512, name="llm_route")
+            try:
+                r = structured(RouteDecision, ROUTER_SYSTEM,
+                               f"<recent_context>\n{ctx or '(none)'}\n</recent_context>\n<latest_user_message>\n{msg}\n</latest_user_message>",
+                               model=settings.router_model, thinking={"type": "disabled"},
+                               max_tokens=512, name="llm_route")
+            except Exception:  # a routing failure shouldn't fail the turn: retrieve and save as usual
+                log.warning("router failed; using the safe default route", exc_info=True)
+                r = RouteDecision(needs_memory=True, search_queries=[], may_contain_facts=True)
         annotate(input=msg, output=r.model_dump())
         return {"route": r.model_dump(), "pinned": pinned}
 
@@ -182,8 +188,9 @@ class MemoryAgent:
         tool_defs = self.tools.definitions() if self.tools else []
         tool_calls: list[dict] = []
 
+        on_text = self._streams.get(s.get("turn_id", ""))
         for _ in range(MAX_TOOL_ROUNDS + 1):
-            resp = self._chat_call(system, messages, tool_defs)
+            resp = self._chat_call(system, messages, tool_defs, on_text)
             if resp.stop_reason == "refusal":
                 return {"reply": "Sorry — I can't help with that one.", "tool_calls": tool_calls}
             if resp.stop_reason != "tool_use":
@@ -192,7 +199,10 @@ class MemoryAgent:
             results = []
             for block in resp.content:
                 if block.type == "tool_use":
-                    out, is_err = self.tools.call(block.name, dict(block.input or {}))
+                    if not isinstance(block.input, dict):  # streamed tool input that didn't parse
+                        out, is_err = "Tool input was not valid JSON; call the tool again.", True
+                    else:
+                        out, is_err = self.tools.call(block.name, dict(block.input))
                     tool_calls.append({"name": block.name, "input": block.input, "output": out, "is_error": is_err})
                     results.append({"type": "tool_result", "tool_use_id": block.id, "content": out, "is_error": is_err})
             messages.append({"role": "user", "content": results})
@@ -201,7 +211,7 @@ class MemoryAgent:
         return {"reply": reply or "(no reply)", "tool_calls": tool_calls}
 
     @traced("llm_chat", as_type="generation", capture_output=False)
-    def _chat_call(self, system: str, messages: list, tools: list):
+    def _chat_call(self, system: str, messages: list, tools: list, on_text: Callable[[str], None] | None = None):
         kwargs: dict[str, Any] = dict(
             model=settings.chat_model,
             max_tokens=16000,
@@ -214,7 +224,15 @@ class MemoryAgent:
         )
         if tools:
             kwargs["tools"] = tools
-        resp = client().beta.messages.create(**kwargs)
+        if on_text is None:
+            resp = client().beta.messages.create(**kwargs)
+        else:
+            if tools:  # stream tool inputs as they're generated; the loop checks they parsed
+                kwargs["tools"] = [{**t, "eager_input_streaming": True} for t in tools]
+            with client().beta.messages.stream(**kwargs) as stream:
+                for text in stream.text_stream:
+                    on_text(text)
+                resp = stream.get_final_message()
         annotate_generation(settings.chat_model, resp.usage, input=_readable(messages),
                             output=[b.model_dump() for b in resp.content if b.type in ("text", "tool_use")],
                             metadata={"stop_reason": resp.stop_reason, "tools": [t["name"] for t in tools]})
@@ -278,11 +296,20 @@ class MemoryAgent:
 
     @traced("chat_turn", as_type="agent", capture_output=False)
     def run(self, session_id: str, user_message: str, history: list[dict] | None = None,
-            background_memory: bool = False) -> TurnState:
-        out = self.graph.invoke({"session_id": session_id, "user_message": user_message, "history": history or [],
-                                 "retrieved": [], "pinned": [], "tool_calls": [], "candidates": [], "memory_ops": [],
-                                 "background_memory": background_memory, "turn_id": uuid.uuid4().hex,
-                                 "memory_pending": False})
+            background_memory: bool = False, on_text: Callable[[str], None] | None = None) -> TurnState:
+        """Run one turn. With `on_text`, the reply is streamed: each text chunk is passed to it
+        as the model writes. The returned state's `reply` is still the authoritative final text
+        (a refusal or a tool round can replace what was streamed)."""
+        turn_id = uuid.uuid4().hex
+        if on_text is not None:
+            self._streams[turn_id] = on_text
+        try:
+            out = self.graph.invoke({"session_id": session_id, "user_message": user_message, "history": history or [],
+                                     "retrieved": [], "pinned": [], "tool_calls": [], "candidates": [], "memory_ops": [],
+                                     "background_memory": background_memory, "turn_id": turn_id,
+                                     "memory_pending": False})
+        finally:
+            self._streams.pop(turn_id, None)
         annotate(input=user_message, output=out.get("reply"),
                  metadata={"session_id": session_id, "route": out.get("route"),
                            "memory": "queued in background" if out.get("memory_pending") else out.get("memory_ops")})

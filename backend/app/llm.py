@@ -23,18 +23,20 @@ class LLMRefusal(RuntimeError):
 
 
 def structured(schema: type[T], system: str, user: str, *, model: str | None = None,
-               max_tokens: int = 2048, name: str = "structured_call") -> T:
+               max_tokens: int = 2048, name: str = "structured_call", thinking: dict | None = None) -> T:
     """One cheap structured-output call (used by routing, extraction, conflict resolution)."""
     model = model or settings.memory_model
 
     @traced(name, as_type="generation", capture_output=False)
     def _call() -> T:
+        extra = {"thinking": thinking} if thinking else {}
         resp = client().messages.parse(
             model=model,
             max_tokens=max_tokens,
             system=system,
             messages=[{"role": "user", "content": user}],
             output_format=schema,
+            **extra,
         )
         annotate_generation(model, resp.usage, input=user, output=str(resp.parsed_output))
         if resp.stop_reason == "refusal":

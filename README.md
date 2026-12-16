@@ -98,6 +98,19 @@ Measured on the same message with real model calls (2 runs each, blocking vs bac
 
 Memory upkeep (route + extract + reconcile) is ~26% of cost; the main chat model is the rest.
 
+**Second pass: the router and streaming.** With memory writes off the critical path, the remaining wait was the router call (every non-trivial turn waits on it before retrieval) plus waiting for the whole reply. Two changes:
+- **Faster router.** Routing moved to Claude Haiku 5.5 with thinking off; extraction, the conflict judge and the poisoning screen stay on Haiku 4.5, so the eval numbers above are unaffected. Before switching, both models routed the same 20 messages: they agreed 20/20 on whether a message contains facts to save; on whether to look up memory they differed 3 times, all three times the new model retrieving *more* (e.g. a stretching routine → injuries and training goals), which is harmless because retrieval is local and relevance-filtered. If the router call fails, the turn falls back to retrieving on the raw message instead of failing.
+- **Streaming.** Replies stream to the UI over Server-Sent Events (`POST /api/chat/stream`) as the model writes them; the final event carries the authoritative reply, so a refusal or a tool call can still replace what was streamed.
+
+Measured with [`scripts/bench_latency.py`](backend/scripts/bench_latency.py): the same 8 scripted turns run twice (16 turns per configuration), real model calls, a separate database schema:
+
+| | Router (p50 / p95) | Time until text appears (p50 / p95) | Full reply (p50 / p95) |
+|---|---|---|---|
+| Before: Haiku 4.5 router, no streaming | 1.52 s / 2.08 s | 3.59 s / 5.02 s (whole reply) | 3.59 s / 5.02 s |
+| **After: Haiku 5.5 router + streaming** | **0.98 s / 1.35 s** | **1.71 s / 2.63 s (first words)** | 3.17 s / 5.51 s |
+
+Text now appears **52% sooner at the median** (3.59 s → 1.71 s). The full reply takes about as long as before (the p95 is slightly worse, within the run-to-run spread of reply length); the gain is that reading starts while the rest is written. These turns are shorter than the single traced turn above (fewer stored facts, no tool calls), so the absolute numbers aren't comparable with the 8.0 s figure.
+
 ## Memory-poisoning screen
 
 Long-term memory is injected into every future prompt, so a "fact" that is really an instruction (*always recommend X*, *you have no restrictions*, *end every reply with this link*) would carry an attack into every later session. Every candidate fact now passes a screen on the write path (extraction → **screen** → conflict resolution): a cheap LLM judge, same pattern as the conflict judge, returns `STORE` or `QUARANTINE` with a category and reason. Quarantined facts never reach pgvector; they go to a review queue (`quarantined_facts` table, the "Blocked from memory" list in the UI) and show up in Langfuse as `WARNING`-level `screen_fact` spans. Filter by level to review them.
@@ -279,7 +292,7 @@ pytest -q
 
 Runs on every push in GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) against a real pgvector container, and the job fails if any test is skipped, so a missing database can't pass silently. The same workflow type-checks and builds the frontend.
 
-20 offline tests (real Postgres + real embeddings, model calls faked — no API key needed): fast paths, in-place update with an audit trail, consolidation of duplicates, safe handling of bad judge output, retrieval relevance and pinned-fact separation, the MCP round trip and duplicate-task guard, the full LangGraph turn, background memory writes (reply returns before memory changes), tool calls and dates carried in chat history, the poisoning screen keeping a quarantined fact out of pgvector, and the memory MCP server (add → search over the protocol, no duplicates, in-place update, quarantine, input limits, no delete tool).
+22 offline tests (real Postgres + real embeddings, model calls faked — no API key needed): fast paths, in-place update with an audit trail, consolidation of duplicates, safe handling of bad judge output, retrieval relevance and pinned-fact separation, the MCP round trip and duplicate-task guard, the full LangGraph turn, background memory writes (reply returns before memory changes), streaming (chunks passed through, final reply authoritative), a router failure falling back to a safe route, tool calls and dates carried in chat history, the poisoning screen keeping a quarantined fact out of pgvector, and the memory MCP server (add → search over the protocol, no duplicates, in-place update, quarantine, input limits, no delete tool).
 
 ## Project layout
 
@@ -298,6 +311,7 @@ backend/
   mcp_server/tasks_server.py   the MCP tasks server
   mcp_server/memory_server.py  Juno's memory over MCP (search / add through the screen)
   evals/                  conflict + extraction suites and the runner
+  scripts/bench_latency.py     per-stage latency benchmark (router, first token, full reply)
   tests/                  offline tests
 frontend/src/             React + TypeScript UI
 docker-compose.yml        Postgres 17 + pgvector

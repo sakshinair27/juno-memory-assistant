@@ -31,6 +31,9 @@ class Settings:
     chat_model: str = os.getenv("CHAT_MODEL", "claude-opus-5-5")
     chat_effort: str = os.getenv("CHAT_EFFORT", "low")  # low keeps voice replies snappy
     memory_model: str = os.getenv("MEMORY_MODEL", "claude-haiku-4-5")
+    # The router runs before every reply, so it gets the fastest model (thinking off).
+    # Measured on 20 messages: 0.95s vs 1.27s p50, same may_contain_facts decision 20/20.
+    router_model: str = os.getenv("ROUTER_MODEL", "claude-haiku-5-5")
 
     # Local embeddings (no API key needed). bge-small = 384 dims.
     embed_model: str = os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5")

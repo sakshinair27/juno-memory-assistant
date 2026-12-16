@@ -84,7 +84,43 @@ async function json<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+type HistoryItem = { role: Role; content: string; at?: string; tool_calls?: Pick<ToolCall, "name" | "input" | "output">[] };
+
+// Streams one turn over Server-Sent Events: onDelta gets reply text as it's written,
+// and the promise resolves with the full payload (whose reply is authoritative).
+async function chatStream(session_id: string, message: string, history: HistoryItem[],
+                          onDelta: (text: string) => void): Promise<ChatResponse> {
+  const res = await fetch("/api/chat/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id, message, history }),
+  });
+  if (!res.ok || !res.body) return json<ChatResponse>(res);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let sep;
+    while ((sep = buf.indexOf("\n\n")) >= 0) {
+      const raw = buf.slice(0, sep);
+      buf = buf.slice(sep + 2);
+      const event = /^event: (.*)$/m.exec(raw)?.[1];
+      const data = /^data: (.*)$/m.exec(raw)?.[1];
+      if (!event || data === undefined) continue;
+      const payload = JSON.parse(data);
+      if (event === "delta") onDelta(payload.text);
+      else if (event === "done") return payload as ChatResponse;
+      else if (event === "error") throw new Error(payload.detail || "stream error");
+    }
+  }
+  throw new Error("The connection closed before the reply finished.");
+}
+
 export const api = {
+  chatStream,
   chat: (session_id: string, message: string,
          history: { role: Role; content: string; at?: string; tool_calls?: Pick<ToolCall, "name" | "input" | "output">[] }[]) =>
     fetch("/api/chat", {

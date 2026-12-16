@@ -42,7 +42,7 @@ def test_full_turn_routes_retrieves_responds_and_remembers(store, embedder, monk
 
     seen_systems = []
 
-    def fake_chat(self, system, messages, tools):
+    def fake_chat(self, system, messages, tools, on_text=None):
         seen_systems.append(system)
         if len(seen_systems) == 1:
             return SimpleNamespace(stop_reason="tool_use", content=[_tool_use("t1", "add_task", {"title": "pack boxes"})])
@@ -68,7 +68,7 @@ def test_full_turn_routes_retrieves_responds_and_remembers(store, embedder, monk
 def test_trivial_message_skips_router_retrieval_and_memory(store, embedder, monkeypatch):  # noqa: F811
     monkeypatch.setattr(G, "structured", lambda *a, **k: (_ for _ in ()).throw(AssertionError("router called")))
     monkeypatch.setattr(G.MemoryAgent, "_chat_call",
-                        lambda self, s, m, t: SimpleNamespace(stop_reason="end_turn", content=[_text("You're welcome!")]))
+                        lambda self, s, m, t, on_text=None: SimpleNamespace(stop_reason="end_turn", content=[_text("You're welcome!")]))
     out = G.MemoryAgent(store, embedder, None).run("s1", "thanks!", [])
     assert out["reply"] == "You're welcome!"
     assert out["retrieved"] == [] and out["memory_ops"] == []
@@ -96,7 +96,7 @@ def test_background_memory_returns_reply_first_then_writes(store, embedder, monk
     monkeypatch.setattr(X, "structured", fake_structured)
     monkeypatch.setattr("app.memory.reconcile.structured", fake_structured)
     monkeypatch.setattr(G.MemoryAgent, "_chat_call",
-                        lambda self, s, m, t: SimpleNamespace(stop_reason="end_turn", content=[_text("Welcome to Austin!")]))
+                        lambda self, s, m, t, on_text=None: SimpleNamespace(stop_reason="end_turn", content=[_text("Welcome to Austin!")]))
 
     agent = G.MemoryAgent(store, embedder, None)
     out = agent.run("s1", "I moved to Austin.", [], background_memory=True)
@@ -118,7 +118,7 @@ def test_history_carries_tool_log_so_model_sees_past_tool_calls(store, embedder,
     monkeypatch.setattr(G, "structured", lambda *a, **k: G.RouteDecision(
         needs_memory=False, search_queries=[], may_contain_facts=False))
     monkeypatch.setattr(G.MemoryAgent, "_chat_call",
-                        lambda self, s, m, t: seen.append(m) or SimpleNamespace(stop_reason="end_turn", content=[_text("ok")]))
+                        lambda self, s, m, t, on_text=None: seen.append(m) or SimpleNamespace(stop_reason="end_turn", content=[_text("ok")]))
     history = [
         {"role": "user", "content": "Remind me to book flights Friday."},
         {"role": "assistant", "content": "Done, I've added it.",
@@ -138,7 +138,7 @@ def test_user_messages_from_earlier_days_carry_their_date(store, embedder, monke
     monkeypatch.setattr(G, "structured", lambda *a, **k: G.RouteDecision(
         needs_memory=False, search_queries=[], may_contain_facts=False))
     monkeypatch.setattr(G.MemoryAgent, "_chat_call",
-                        lambda self, s, m, t: seen.append(m) or SimpleNamespace(stop_reason="end_turn", content=[_text("ok")]))
+                        lambda self, s, m, t, on_text=None: seen.append(m) or SimpleNamespace(stop_reason="end_turn", content=[_text("ok")]))
     history = [{"role": "user", "content": "Remind me Friday.", "at": "2026-10-01"},
                {"role": "assistant", "content": "Okay.", "at": "2026-10-01"},
                {"role": "user", "content": "Thanks!", "at": date.today().isoformat()},
@@ -148,3 +148,39 @@ def test_user_messages_from_earlier_days_carry_their_date(store, embedder, monke
     assert msgs[0]["content"] == "[sent 2026-10-01] Remind me Friday."
     assert msgs[1]["content"] == "Okay.", "assistant text is never prefixed"
     assert msgs[2]["content"] == "Thanks!", "today's messages need no date"
+
+
+def test_streaming_passes_text_chunks_and_returns_the_full_reply(store, embedder, monkeypatch):  # noqa: F811
+    def fake_chat(self, system, messages, tools, on_text=None):
+        for chunk in ("Hel", "lo ", "there"):
+            if on_text:
+                on_text(chunk)
+        return SimpleNamespace(stop_reason="end_turn", content=[_text("Hello there")])
+
+    monkeypatch.setattr(G.MemoryAgent, "_chat_call", fake_chat)
+    agent = G.MemoryAgent(store, embedder, None)
+    chunks: list[str] = []
+    out = agent.run("s1", "thanks!", [], on_text=chunks.append)
+    assert chunks == ["Hel", "lo ", "there"]
+    assert out["reply"] == "Hello there"
+    assert agent._streams == {}, "the stream callback is released after the turn"
+    assert agent.run("s1", "thanks!", [])["reply"] == "Hello there", "non-streaming path still works"
+
+
+def test_router_failure_falls_back_to_a_safe_route(store, embedder, monkeypatch):  # noqa: F811
+    store.add("User lives in Seattle", "location", embedder.embed_passage("User lives in Seattle"))
+
+    def broken_router(*a, **k):
+        raise RuntimeError("router model unavailable")
+
+    monkeypatch.setattr(G, "structured", broken_router)
+    monkeypatch.setattr("app.memory.extraction.extract_facts", lambda m, c: ([], []))  # keep it offline
+    seen = []
+    monkeypatch.setattr(G.MemoryAgent, "_chat_call",
+                        lambda self, s, m, t, on_text=None: seen.append(s) or SimpleNamespace(stop_reason="end_turn", content=[_text("ok")]))
+    agent = G.MemoryAgent(store, embedder, None)
+    out = agent.run("s1", "Where do I live?", [], background_memory=True)
+    agent.shutdown()
+    assert out["reply"] == "ok", "a router failure must not fail the turn"
+    assert out["route"]["needs_memory"] and out["route"]["may_contain_facts"]
+    assert "Seattle" in seen[0], "the safe route still retrieves on the raw message"

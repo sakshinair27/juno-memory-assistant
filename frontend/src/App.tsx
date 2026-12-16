@@ -43,6 +43,7 @@ export default function App() {
       .map((m) => (m.meta?.memory_pending ? { ...m, meta: { ...m.meta, memory_pending: false } } : m)));
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [streaming, setStreaming] = useState(""); // reply text arriving for the current turn
   const [memories, setMemories] = useState<Memory[]>([]);
   const [events, setEvents] = useState<MemoryEvent[]>([]);
   const [blocked, setBlocked] = useState<Quarantined[]>([]);
@@ -76,7 +77,7 @@ export default function App() {
   useEffect(() => { save("sessionNo", sessionNo); }, [sessionNo]);
   useEffect(() => { save(`msgs:${sessionId}`, messages.filter((m) => !m.error)); }, [messages, sessionId]);
   useEffect(() => { save("voiceOut", voiceOut); }, [voiceOut]);
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, busy]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, busy, streaming]);
 
   async function send(text: string) {
     const content = text.trim();
@@ -92,7 +93,8 @@ export default function App() {
     setInput("");
     setBusy(true);
     try {
-      const { reply, ...meta } = await api.chat(sessionId, content, history);
+      const { reply, ...meta } = await api.chatStream(sessionId, content, history,
+        (t) => setStreaming((s) => s + t));
       setMessages((m) => [...m, { role: "assistant", content: reply, meta, at: today() }]);
       if (voiceOut) speak(reply, voice.elevenlabs);
       refresh();
@@ -100,6 +102,7 @@ export default function App() {
     } catch (e) {
       setMessages((m) => [...m, { role: "assistant", content: `Something went wrong: ${(e as Error).message}`, error: true }]);
     } finally {
+      setStreaming("");
       setBusy(false);
     }
   }
@@ -214,7 +217,9 @@ export default function App() {
           ))}
           {busy && (
             <div className="msg assistant">
-              <div className="bubble typing"><span /><span /><span /></div>
+              {streaming
+                ? <div className="bubble streaming">{streaming}</div>
+                : <div className="bubble typing"><span /><span /><span /></div>}
             </div>
           )}
           <div ref={endRef} />
