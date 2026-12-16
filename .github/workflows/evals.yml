@@ -21,21 +21,8 @@ jobs:
   evals:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      db:
-        image: pgvector/pgvector:pg17
-        env:
-          POSTGRES_USER: memory
-          POSTGRES_PASSWORD: memory
-          POSTGRES_DB: memory
-        ports:
-          - 5434:5432
-        options: >-
-          --health-cmd "pg_isready -U memory"
-          --health-interval 2s
-          --health-retries 30
     env:
-      DATABASE_URL: postgresql://memory:memory@localhost:5434/memory
+      DATABASE_URL: postgresql://memory:memory@localhost:5432/memory
       FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.fastembed
       LANGFUSE_TRACING_ENABLED: "false"
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -54,6 +41,16 @@ jobs:
         with:
           path: .fastembed
           key: fastembed-bge-small-en-v1.5
+      # Postgres is preinstalled on GitHub's Ubuntu runners; add pgvector from Ubuntu's
+      # packages instead of pulling an image from Docker Hub (which rate-limits CI pulls).
+      - name: Start Postgres with pgvector
+        run: |
+          PG=$(ls /usr/lib/postgresql | sort -n | tail -1)
+          sudo apt-get update -q
+          sudo apt-get install -y -q "postgresql-${PG}-pgvector"
+          sudo systemctl start postgresql
+          sudo -u postgres psql -q -c "CREATE USER memory WITH PASSWORD 'memory' SUPERUSER;" -c "CREATE DATABASE memory OWNER memory;"
+          pg_isready -h localhost
       - run: pip install -r requirements.txt
       - name: Check the API key secret is set
         run: test -n "$ANTHROPIC_API_KEY" || (echo "Add a repository secret named ANTHROPIC_API_KEY" && exit 1)

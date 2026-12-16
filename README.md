@@ -290,7 +290,7 @@ cd backend
 pytest -q
 ```
 
-Runs on every push in GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) against a real pgvector container, and the job fails if any test is skipped, so a missing database can't pass silently. The same workflow type-checks and builds the frontend.
+Runs on every push in GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) against a real Postgres + pgvector database, and the job fails if any test is skipped, so a missing database can't pass silently. The same workflow type-checks and builds the frontend.
 
 22 offline tests (real Postgres + real embeddings, model calls faked — no API key needed): fast paths, in-place update with an audit trail, consolidation of duplicates, safe handling of bad judge output, retrieval relevance and pinned-fact separation, the MCP round trip and duplicate-task guard, the full LangGraph turn, background memory writes (reply returns before memory changes), streaming (chunks passed through, final reply authoritative), a router failure falling back to a safe route, tool calls and dates carried in chat history, the poisoning screen keeping a quarantined fact out of pgvector, and the memory MCP server (add → search over the protocol, no duplicates, in-place update, quarantine, input limits, no delete tool).
 
