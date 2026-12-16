@@ -1,6 +1,7 @@
 # Juno
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/sakshinair27-juno-memory-assistant-wdv9ga?v=44d4be2ad6cec53e15168716a87742b5)](https://m8ven.ai/mcp/sakshinair27-juno-memory-assistant-wdv9ga?s=readme)
+[![CI](https://github.com/sakshinair27/juno-memory-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/sakshinair27/juno-memory-assistant/actions/workflows/ci.yml)
 
 **Juno** is a voice-and-chat personal assistant that remembers you across sessions — preferences, ongoing projects, facts you've mentioned — and uses them to personalize answers. The memory system is built from scratch: **extraction → pgvector storage → conflict resolution → relevance-filtered retrieval**, orchestrated by a LangGraph agent, with one MCP tool for "remind me to…".
 
@@ -181,6 +182,8 @@ python -m evals.run_evals --suite conflict --cases conflict_heldout.json   # hel
 python -m evals.run_evals --suite conflict --cases conflict_heldout.json --baseline
 ```
 
+**Quality gate.** `python -m evals.check_gates` fails (exit 1) if the latest report drops below fixed floors: contradictions ≥ 80%, additions ≥ 80%, restatements ≥ 75%, extraction ≥ 85%, poisoned facts quarantined ≥ 90%, and at most 1 benign fact blocked. The floors sit a little below the measured numbers because LLM-judged evals move by a case between identical runs. The gate is checked against the baseline too: append-only memory fails it (0/10 held-out). In GitHub Actions the eval workflow is **manual** (Actions → Evals → Run workflow) because every run calls the API; it needs an `ANTHROPIC_API_KEY` repository secret.
+
 ### Results
 
 **Headline — held-out set (10 cases, written after tuning, run once):**
@@ -225,6 +228,8 @@ All numbers: Claude Haiku 4.5 for extraction/judging, graded by Claude Sonnet 5.
 cd backend
 pytest -q
 ```
+
+Runs on every push in GitHub Actions ([`ci.yml`](.github/workflows/ci.yml)) against a real pgvector container, and the job fails if any test is skipped, so a missing database can't pass silently. The same workflow type-checks and builds the frontend.
 
 14 offline tests (real Postgres + real embeddings, model calls faked — no API key needed): fast paths, in-place update with an audit trail, consolidation of duplicates, safe handling of bad judge output, retrieval relevance and pinned-fact separation, the MCP round trip and duplicate-task guard, the full LangGraph turn, background memory writes (reply returns before memory changes), tool calls and dates carried in chat history, and the poisoning screen keeping a quarantined fact out of pgvector.
 
