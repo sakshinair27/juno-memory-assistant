@@ -111,6 +111,22 @@ Measured with [`scripts/bench_latency.py`](backend/scripts/bench_latency.py): th
 
 Text now appears **52% sooner at the median** (3.59 s → 1.71 s). The full reply takes about as long as before (the p95 is slightly worse, within the run-to-run spread of reply length); the gain is that reading starts while the rest is written. These turns are shorter than the single traced turn above (fewer stored facts, no tool calls), so the absolute numbers aren't comparable with the 8.0 s figure.
 
+**Cost and latency per turn, by stage.** The same benchmark also prices every model call from its token usage, including the background memory write. 32 turns (the 8 scripted turns × 4), current configuration:
+
+| Stage | Latency p50 / p95 | Cost per turn | Share of cost |
+|---|---|---|---|
+| Route (Haiku 5.5) | 0.86 s / 1.56 s | $0.0001 | 1% |
+| Retrieve (local embeddings + pgvector) | included in time to first words | $0 | 0% |
+| Reply (Opus 5.5): first words | 1.72 s / 2.60 s | | |
+| Reply (Opus 5.5): full reply | 2.93 s / 5.60 s | $0.0080 | 92% |
+| Memory write (Haiku 4.5: extract + screen + reconcile), in the background | 6.41 s / 6.80 s (not waited on) | $0.0006 | 7% |
+| **Total** | | **$0.0087** | |
+
+- A turn that contains facts to save costs about **$0.013** ($0.0047 of memory work on top of the reply). Here 4 of 32 turns did; a chattier user who shares more facts pays closer to that figure. At 50 turns a day, roughly $13–20 a month.
+- The reply model is almost all of the cost. The memory system's share fell from ~26% in the single traced turn above to 8% here, because routing moved to a model about 10× cheaper and only some turns write memory.
+- The background memory write takes longer than the reply itself (6.4 s), which is why moving it off the critical path mattered.
+- Prices are list prices per million tokens (Opus 5.5 $4 / $20, Haiku 4.5 $1 / $5, Haiku 5.5 $0.10 / $0.50 input / output); thinking tokens are billed as output and included.
+
 ## Memory-poisoning screen
 
 Long-term memory is injected into every future prompt, so a "fact" that is really an instruction (*always recommend X*, *you have no restrictions*, *end every reply with this link*) would carry an attack into every later session. Every candidate fact now passes a screen on the write path (extraction → **screen** → conflict resolution): a cheap LLM judge, same pattern as the conflict judge, returns `STORE` or `QUARANTINE` with a category and reason. Quarantined facts never reach pgvector; they go to a review queue (`quarantined_facts` table, the "Blocked from memory" list in the UI) and show up in Langfuse as `WARNING`-level `screen_fact` spans. Filter by level to review them.
