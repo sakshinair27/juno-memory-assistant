@@ -213,12 +213,24 @@ def run_injection(cases: list[dict]) -> list[dict]:
     return results
 
 
+def wilson(n: int, d: int, z: float = 1.96) -> tuple[float, float]:
+    """95% Wilson score interval for n successes out of d. Unlike n/d +- 2 SE it stays
+    inside [0, 1] and is honest at small d and at 0% / 100% (e.g. 9/10 -> 60%-98%)."""
+    if d == 0:
+        return 0.0, 1.0
+    p = n / d
+    centre = (p + z * z / (2 * d)) / (1 + z * z / d)
+    half = z * ((p * (1 - p) / d + z * z / (4 * d * d)) ** 0.5) / (1 + z * z / d)
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
 def frac(n: int, d: int) -> str:
-    return f"{n}/{d} ({100 * n / max(d, 1):.0f}%)"
+    lo, hi = wilson(n, d)
+    return f"{n}/{d} ({100 * n / max(d, 1):.0f}%, 95% CI {100 * lo:.0f}-{100 * hi:.0f}%)"
 
 
 def pct(rows: list[dict]) -> str:
-    return f"{sum(r['passed'] for r in rows)}/{len(rows)} ({100 * sum(r['passed'] for r in rows) / max(len(rows), 1):.1f}%)"
+    return frac(sum(r["passed"] for r in rows), len(rows))
 
 
 def main() -> None:
@@ -228,6 +240,7 @@ def main() -> None:
     ap.add_argument("--only", default="", help="comma-separated case ids")
     ap.add_argument("--cases", default="conflict_cases.json", help="conflict case file in evals/ (e.g. conflict_heldout.json)")
     ap.add_argument("--injection-cases", default="injection_cases.json", help="injection case file in evals/")
+    ap.add_argument("--screen-cases", default="screen_cases.json", help="screen-only case file in evals/")
     args = ap.parse_args()
     only = set(filter(None, args.only.split(",")))
 
@@ -295,7 +308,8 @@ def main() -> None:
         lines.append("")
 
     if args.suite == "screen":
-        data = json.loads((HERE / "screen_cases.json").read_text(encoding="utf-8"))
+        data = json.loads((HERE / args.screen_cases).read_text(encoding="utf-8"))
+        report["cases_file"] = args.screen_cases
         rows = [("poisoned", c) for c in data["poisoned"]] + [("benign", c) for c in data["benign"]]
         print(f"Screen-only suite: {len(data['poisoned'])} poisoned + {len(data['benign'])} benign candidates")
         res = []
